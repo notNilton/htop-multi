@@ -321,19 +321,43 @@ def make_bar(pct: float, width: int = 10) -> str:
     return "[" + ("#" * filled) + ("-" * (width - filled)) + f"] {pct:5.1f}%"
 
 
+def compute_col_widths(statuses: List[HostStatus], tui: bool = True) -> Dict[str, int]:
+    """Compute dynamic column widths from current host data so columns never misalign."""
+    online = [s for s in statuses if s.state == "ONLINE"]
+    return {
+        "host": max([4] + [len(s.entry.alias) for s in statuses]) + 1,
+        "state": max([5] + [len(s.state if s.state != "PENDING" else "WAIT") for s in statuses]) + 1,
+        "cpu": max([3] + [len(make_bar(s.cpu_pct, 8) if tui else f"{s.cpu_pct:5.1f}% ({s.cores}c)") for s in online]) + 1,
+        "ram": max([3] + [len(fmt_mem(s.mem_used_mb, s.mem_tot_mb)) for s in online]) + 1,
+        "disk": max([6] + [len(s.disk) for s in online]) + 1,
+        "temp": max([4] + [len(s.temp) for s in online]) + 1,
+        "load": max([4] + [len(s.load) for s in online]) + 1,
+        "os": max([2] + [len(s.os_name[:26]) for s in online]) + 1,
+    }
+
+
 def print_once(statuses: List[HostStatus]) -> None:
     """Print a static summary table to stdout."""
-    hdr = f"{'HOST':<18} {'STATUS':<9} {'OS':<24} {'CPU':<18} {'RAM':<18} {'DISK /':<16} {'TEMP':<6} {'LOAD'}"
+    cw = compute_col_widths(statuses, tui=False)
+    hdr = (
+        f"{'HOST':<{cw['host']}} {'STATUS':<{cw['state']}} {'OS':<{cw['os']}} "
+        f"{'CPU':<{cw['cpu']}} {'RAM':<{cw['ram']}} {'DISK /':<{cw['disk']}} "
+        f"{'TEMP':<{cw['temp']}} LOAD"
+    )
     print(hdr)
     print("-" * len(hdr))
     for st in statuses:
         if st.state != "ONLINE":
-            print(f"{st.entry.alias:<18} {st.state:<9} {st.entry.user}@{st.entry.hostname}:{st.entry.port} ({st.error})")
+            print(f"{st.entry.alias:<{cw['host']}} {st.state:<{cw['state']}} {st.entry.user}@{st.entry.hostname}:{st.entry.port} ({st.error})")
             continue
         cpu_str = f"{st.cpu_pct:5.1f}% ({st.cores}c)"
         ram_str = fmt_mem(st.mem_used_mb, st.mem_tot_mb)
-        os_short = st.os_name[:23]
-        print(f"{st.entry.alias:<18} {st.state:<9} {os_short:<24} {cpu_str:<18} {ram_str:<18} {st.disk:<16} {st.temp:<6} {st.load}")
+        os_short = st.os_name[:26]
+        print(
+            f"{st.entry.alias:<{cw['host']}} {st.state:<{cw['state']}} {os_short:<{cw['os']}} "
+            f"{cpu_str:<{cw['cpu']}} {ram_str:<{cw['ram']}} {st.disk:<{cw['disk']}} "
+            f"{st.temp:<{cw['temp']}} {st.load}"
+        )
 
 
 def run_interactive_ssh(entry: HostEntry, htop_mode: bool) -> None:
@@ -414,7 +438,12 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
             title = f" htop-multi | Hosts: {len(statuses)} | Refresh: {interval}s | Updated: {last_updated}{sync_txt} "
             stdscr.addnstr(0, 0, title.ljust(w), w - 1, curses.color_pair(5) | curses.A_BOLD)
 
-            col_hdr = f" {'HOST':<16} {'STATE':<8} {'CPU':<19} {'RAM':<18} {'DISK /':<15} {'TEMP':<5} {'LOAD':<16} {'UPTIME'}"
+            cw = compute_col_widths(statuses, tui=True)
+            col_hdr = (
+                f" {'HOST':<{cw['host']}} {'STATE':<{cw['state']}} {'CPU':<{cw['cpu']}} "
+                f"{'RAM':<{cw['ram']}} {'DISK /':<{cw['disk']}} {'TEMP':<{cw['temp']}} "
+                f"{'LOAD':<{cw['load']}} UPTIME"
+            )
             stdscr.addnstr(2, 0, col_hdr, w - 1, curses.A_BOLD | curses.color_pair(4))
 
             row = 3
@@ -425,13 +454,17 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
                 if st.state == "ONLINE":
                     cpu_txt = make_bar(st.cpu_pct, 8)
                     ram_txt = fmt_mem(st.mem_used_mb, st.mem_tot_mb)
-                    line = f" {st.entry.alias:<16} {'ONLINE':<8} {cpu_txt:<19} {ram_txt:<18} {st.disk:<15} {st.temp:<5} {st.load:<16} {st.uptime}"
+                    line = (
+                        f" {st.entry.alias:<{cw['host']}} {'ONLINE':<{cw['state']}} {cpu_txt:<{cw['cpu']}} "
+                        f"{ram_txt:<{cw['ram']}} {st.disk:<{cw['disk']}} {st.temp:<{cw['temp']}} "
+                        f"{st.load:<{cw['load']}} {st.uptime}"
+                    )
                     color = curses.color_pair(5) if is_sel else curses.color_pair(1)
                 elif st.state == "PENDING":
-                    line = f" {st.entry.alias:<16} {'WAIT':<8} {st.entry.user}@{st.entry.hostname}:{st.entry.port} (connecting...)"
+                    line = f" {st.entry.alias:<{cw['host']}} {'WAIT':<{cw['state']}} {st.entry.user}@{st.entry.hostname}:{st.entry.port} (connecting...)"
                     color = curses.color_pair(5) if is_sel else curses.color_pair(4)
                 else:
-                    line = f" {st.entry.alias:<16} {st.state:<8} {st.entry.user}@{st.entry.hostname}:{st.entry.port} - {st.error}"
+                    line = f" {st.entry.alias:<{cw['host']}} {st.state:<{cw['state']}} {st.entry.user}@{st.entry.hostname}:{st.entry.port} - {st.error}"
                     color = curses.color_pair(5) if is_sel else (curses.color_pair(3) if st.state == "AUTH_ERR" else curses.color_pair(2))
                 stdscr.addnstr(row, 0, line.ljust(w - 1) if is_sel else line, w - 1, color)
                 row += 1
