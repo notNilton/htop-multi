@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -58,6 +59,7 @@ EOF
     LOAD=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null)
     CPU_PCT=$(awk -v c="$CORES" '{printf "%.1f", ($1 / (c>0?c:1)) * 100}' /proc/loadavg 2>/dev/null)
     UP=$(uptime -p 2>/dev/null | sed 's/^up //')
+    [ -z "$UP" ] && UP=$(uptime | sed -E 's/.*up ([^,]+(, [^,]+)?), *[0-9]+ user.*/\1/' | xargs)
     DISK=$(df -h / | awk 'NR==2{print $3 "/" $2 " (" $5 ")"}')
     TEMP="-"
     for target in k10temp coretemp zenpower cpu_thermal x86_pkg_temp thinkpad acpitz; do
@@ -152,6 +154,8 @@ def apply_order(entries: List[HostEntry]) -> List[HostEntry]:
     order = load_order()
     if not order:
         return entries
+    local_alias = socket.gethostname() or "localhost"
+    order = [local_alias if x == "localhost" else x for x in order]
     rank = {alias: i for i, alias in enumerate(order)}
     return sorted(entries, key=lambda e: (rank.get(e.alias, len(order)), entries.index(e)))
 
@@ -159,8 +163,9 @@ def apply_order(entries: List[HostEntry]) -> List[HostEntry]:
 def parse_ssh_config(include_all: bool = False) -> List[HostEntry]:
     """Parse ~/.ssh/config into HostEntry items, skipping git-only entries."""
     cfg_path = os.path.expanduser("~/.ssh/config")
+    local_alias = socket.gethostname() or "localhost"
     entries: List[HostEntry] = [
-        HostEntry(alias="localhost", hostname="127.0.0.1", user=os.getenv("USER", ""), is_local=True)
+        HostEntry(alias=local_alias, hostname="127.0.0.1", user=os.getenv("USER", ""), is_local=True)
     ]
     if not os.path.exists(cfg_path):
         return entries
@@ -514,7 +519,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.hosts:
-        entries = [HostEntry(alias="localhost", hostname="127.0.0.1", user=os.getenv("USER", ""), is_local=True)]
+        local_alias = socket.gethostname() or "localhost"
+        entries = [HostEntry(alias=local_alias, hostname="127.0.0.1", user=os.getenv("USER", ""), is_local=True)]
         cfg_map = {e.alias: e for e in parse_ssh_config(include_all=True)}
         for h in args.hosts:
             entries.append(cfg_map.get(h, HostEntry(alias=h, hostname=h, user=os.getenv("USER", ""))))
