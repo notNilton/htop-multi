@@ -34,10 +34,17 @@ if [ "$OS" = "Darwin" ]; then
     COMP=$(echo "$VM" | awk '/Pages occupied by compressor:/{gsub(/\./,"",$5); print $5}')
     MEM_USED_MB=$(( (${ACT:-0} + ${WIR:-0} + ${COMP:-0}) * PG_SZ / 1024 / 1024 ))
     LOAD=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1, $2, $3}')
-    CPU_PCT=$(ps -A -o %cpu | awk 'NR>1{s+=$1} END{printf "%.1f", s}')
+    CPU_PCT=$(ps -A -o %cpu | awk -v c="${CORES:-1}" 'NR>1{s+=$1} END{printf "%.1f", s / (c>0?c:1)}')
     UP=$(uptime | sed -E 's/.*up ([^,]+(, [^,]+)?), [0-9]+ user.*/\1/' | xargs)
     DISK=$(df -h / | awk 'NR==2{print $3 "/" $2 " (" $5 ")"}')
     TEMP="-"
+    if [ -x /opt/homebrew/bin/mactemp ]; then
+        TEMP=$(/opt/homebrew/bin/mactemp 2>/dev/null || echo "-")
+    elif command -v mactemp >/dev/null 2>&1; then
+        TEMP=$(mactemp 2>/dev/null || echo "-")
+    elif command -v osx-cpu-temp >/dev/null 2>&1; then
+        TEMP=$(osx-cpu-temp 2>/dev/null | sed 's/°//')
+    fi
     PROCS=$(ps -Arco pid,comm,%cpu,%mem | head -n 5 | tail -n +2 | awk '{printf "%s|%s|%.1f|%.1f\n", $1, $2, $3, $4}')
 else
     PRETTY=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
@@ -53,15 +60,33 @@ EOF
     UP=$(uptime -p 2>/dev/null | sed 's/^up //')
     DISK=$(df -h / | awk 'NR==2{print $3 "/" $2 " (" $5 ")"}')
     TEMP="-"
-    for z in /sys/class/thermal/thermal_zone*/temp /sys/class/hwmon/hwmon*/temp1_input; do
-        if [ -r "$z" ]; then
-            t=$(cat "$z" 2>/dev/null)
-            if [ -n "$t" ] && [ "$t" -gt 1000 ] 2>/dev/null; then
-                TEMP="$((t / 1000))C"
-                break
+    for target in k10temp coretemp zenpower cpu_thermal x86_pkg_temp thinkpad acpitz; do
+        for d in /sys/class/hwmon/hwmon*; do
+            [ -r "$d/name" ] && [ -r "$d/temp1_input" ] || continue
+            if [ "$(cat "$d/name" 2>/dev/null)" = "$target" ]; then
+                t=$(cat "$d/temp1_input" 2>/dev/null)
+                if [ -n "$t" ] && [ "$t" -gt 1000 ] 2>/dev/null; then
+                    TEMP="$((t / 1000))C"
+                    break 2
+                fi
             fi
-        fi
+        done
     done
+    if [ "$TEMP" = "-" ]; then
+        for z in /sys/class/thermal/thermal_zone*; do
+            [ -r "$z/type" ] && [ -r "$z/temp" ] || continue
+            zt=$(cat "$z/type" 2>/dev/null)
+            case "$zt" in
+                *cpu*|*pkg*|*x86*|*acpitz*|*soc*|*Tctl*)
+                    t=$(cat "$z/temp" 2>/dev/null)
+                    if [ -n "$t" ] && [ "$t" -gt 1000 ] 2>/dev/null; then
+                        TEMP="$((t / 1000))C"
+                        break
+                    fi
+                    ;;
+            esac
+        done
+    fi
     PROCS=$(ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 5 | tail -n +2 | awk '{printf "%s|%s|%s|%s\n", $1, $2, $3, $4}')
 fi
 printf "HOST=%s\nOS=%s\nARCH=%s\nCPU=%s\nCORES=%s\nMEM_TOT=%s\nMEM_USED=%s\nLOAD=%s\nCPU_PCT=%s\nUP=%s\nDISK=%s\nTEMP=%s\nPROCS_START\n%s\n" \
