@@ -33,7 +33,7 @@ htop-multi
 ```
 
 Options:
-- `-i, --interval <sec>`: refresh interval in seconds (default: `5`)
+- `-i, --interval <sec>`: refresh interval in seconds (default: `2`)
 - `-a, --all`: show all aliases from `~/.ssh/config` without deduplicating by host
 - `--once`: print status once to stdout and exit
 - `htop-multi host1 host2`: monitor only the specified hosts

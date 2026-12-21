@@ -100,6 +100,7 @@ class HostStatus:
 
 
 ORDER_FILE = os.path.expanduser("~/.config/htop-multi/order.json")
+CTRL_DIR = os.path.expanduser("~/.cache/htop-multi")
 
 
 def load_order() -> List[str]:
@@ -228,16 +229,20 @@ def parse_probe_output(entry: HostEntry, output: str, latency_ms: int) -> HostSt
 
 
 def probe_host(entry: HostEntry, timeout: int = 4) -> HostStatus:
-    """Run REMOTE_PROBE locally or over SSH."""
+    """Run REMOTE_PROBE locally or over SSH (with ControlMaster multiplexing)."""
     t0 = time.monotonic()
     if entry.is_local:
         cmd = ["sh", "-c", REMOTE_PROBE]
     else:
+        os.makedirs(CTRL_DIR, mode=0o700, exist_ok=True)
         cmd = [
             "ssh",
             "-o", "BatchMode=yes",
             "-o", f"ConnectTimeout={timeout}",
             "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={CTRL_DIR}/cm-%C",
+            "-o", "ControlPersist=60",
             entry.alias,
             "sh -s",
         ]
@@ -341,19 +346,26 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
     }
 
     def worker() -> None:
-        while not stop_event.is_set():
-            with lock:
-                cur_entries = list(state["entries"])
-                state["fetching"] = True
-            new_statuses = collect_all(cur_entries)
-            with lock:
-                # Preserve order for current entries
-                by_alias = {s.entry.alias: s for s in new_statuses}
-                state["statuses"] = [by_alias.get(e.alias, HostStatus(entry=e)) for e in state["entries"]]
-                state["fetching"] = False
-                state["last_updated"] = time.strftime("%H:%M:%S")
-            refresh_event.clear()
-            refresh_event.wait(timeout=interval)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            while not stop_event.is_set():
+                with lock:
+                    cur_entries = list(state["entries"])
+                    state["fetching"] = True
+                futs = {pool.submit(probe_host, e): e.alias for e in cur_entries}
+                for fut in as_completed(futs):
+                    if stop_event.is_set():
+                        break
+                    res = fut.result()
+                    with lock:
+                        for i, existing in enumerate(state["statuses"]):
+                            if existing.entry.alias == res.entry.alias:
+                                state["statuses"][i] = res
+                                break
+                        state["last_updated"] = time.strftime("%H:%M:%S")
+                with lock:
+                    state["fetching"] = False
+                refresh_event.clear()
+                refresh_event.wait(timeout=interval)
 
     bg = threading.Thread(target=worker, daemon=True)
     bg.start()
@@ -471,7 +483,7 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
 def main() -> None:
     parser = argparse.ArgumentParser(description="htop-multi: Multi-host system monitor over SSH")
     parser.add_argument("hosts", nargs="*", help="Specific hosts to monitor (default: reads ~/.ssh/config)")
-    parser.add_argument("-i", "--interval", type=int, default=5, help="Refresh interval in seconds (default: 5)")
+    parser.add_argument("-i", "--interval", type=int, default=2, help="Refresh interval in seconds (default: 2)")
     parser.add_argument("-a", "--all", action="store_true", help="Show all aliases from ~/.ssh/config without deduplicating")
     parser.add_argument("--once", action="store_true", help="Print status once to stdout and exit")
     args = parser.parse_args()
