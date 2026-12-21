@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "htop-multi"
+version = "0.1.0"
+description = "Interactive multi-host system monitor over SSH (Linux & macOS)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [
+    {name = "notNilton", email = "nilton.naab@gmail.com"}
+]
+
+[tool.setuptools]
+script-files = ["htop-multi"]

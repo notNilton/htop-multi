@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""htop-multi: Interactive multi-host system monitor over SSH."""
+
+import argparse
+import curses
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+
+REMOTE_PROBE = r"""
+OS=$(uname -s)
+HOST=$(hostname)
+ARCH=$(uname -m)
+if [ "$OS" = "Darwin" ]; then
+    PRETTY="macOS $(sw_vers -productVersion 2>/dev/null)"
+    CPU_MODEL=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon")
+    CORES=$(sysctl -n hw.ncpu 2>/dev/null || echo "?")
+    MEM_TOT_B=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+    MEM_TOT_MB=$((MEM_TOT_B / 1024 / 1024))
+    PG_SZ=$(pagesize 2>/dev/null || echo 4096)
+    VM=$(vm_stat 2>/dev/null)
+    ACT=$(echo "$VM" | awk '/Pages active:/{gsub(/\./,"",$3); print $3}')
+    WIR=$(echo "$VM" | awk '/Pages wired down:/{gsub(/\./,"",$4); print $4}')
+    COMP=$(echo "$VM" | awk '/Pages occupied by compressor:/{gsub(/\./,"",$5); print $5}')
+    MEM_USED_MB=$(( (${ACT:-0} + ${WIR:-0} + ${COMP:-0}) * PG_SZ / 1024 / 1024 ))
+    LOAD=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1, $2, $3}')
+    CPU_PCT=$(ps -A -o %cpu | awk 'NR>1{s+=$1} END{printf "%.1f", s}')
+    UP=$(uptime | sed -E 's/.*up ([^,]+(, [^,]+)?), [0-9]+ user.*/\1/' | xargs)
+    DISK=$(df -h / | awk 'NR==2{print $3 "/" $2 " (" $5 ")"}')
+    TEMP="-"
+    PROCS=$(ps -Arco pid,comm,%cpu,%mem | head -n 5 | tail -n +2 | awk '{printf "%s|%s|%.1f|%.1f\n", $1, $2, $3, $4}')
+else
+    PRETTY=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+    [ -z "$PRETTY" ] && PRETTY="$OS $(uname -r)"
+    CPU_MODEL=$(awk -F: '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null | xargs)
+    [ -z "$CPU_MODEL" ] && CPU_MODEL=$(lscpu 2>/dev/null | awk -F: '/Model name/{print $2; exit}' | xargs)
+    CORES=$(nproc 2>/dev/null || echo "?")
+    read -r MEM_TOT_MB MEM_USED_MB <<EOF
+$(free -m | awk '/^Mem:/{print $2, $3}')
+EOF
+    LOAD=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null)
+    CPU_PCT=$(awk -v c="$CORES" '{printf "%.1f", ($1 / (c>0?c:1)) * 100}' /proc/loadavg 2>/dev/null)
+    UP=$(uptime -p 2>/dev/null | sed 's/^up //')
+    DISK=$(df -h / | awk 'NR==2{print $3 "/" $2 " (" $5 ")"}')
+    TEMP="-"
+    for z in /sys/class/thermal/thermal_zone*/temp /sys/class/hwmon/hwmon*/temp1_input; do
+        if [ -r "$z" ]; then
+            t=$(cat "$z" 2>/dev/null)
+            if [ -n "$t" ] && [ "$t" -gt 1000 ] 2>/dev/null; then
+                TEMP="$((t / 1000))C"
+                break
+            fi
+        fi
+    done
+    PROCS=$(ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 5 | tail -n +2 | awk '{printf "%s|%s|%s|%s\n", $1, $2, $3, $4}')
+fi
+printf "HOST=%s\nOS=%s\nARCH=%s\nCPU=%s\nCORES=%s\nMEM_TOT=%s\nMEM_USED=%s\nLOAD=%s\nCPU_PCT=%s\nUP=%s\nDISK=%s\nTEMP=%s\nPROCS_START\n%s\n" \
+    "$HOST" "$PRETTY" "$ARCH" "$CPU_MODEL" "$CORES" "$MEM_TOT_MB" "$MEM_USED_MB" "$LOAD" "$CPU_PCT" "$UP" "$DISK" "$TEMP" "$PROCS"
+"""
+
+
+@dataclass
+class HostEntry:
+    alias: str
+    hostname: str
+    user: str
+    port: str = "22"
+    is_local: bool = False
+
+
+@dataclass
+class HostStatus:
+    entry: HostEntry
+    state: str = "PENDING"  # ONLINE, OFFLINE, AUTH_ERR
+    error: str = ""
+    host: str = ""
+    os_name: str = ""
+    arch: str = ""
+    cpu_model: str = ""
+    cores: str = ""
+    mem_tot_mb: int = 0
+    mem_used_mb: int = 0
+    load: str = ""
+    cpu_pct: float = 0.0
+    uptime: str = ""
+    disk: str = ""
+    temp: str = "-"
+    procs: List[Tuple[str, str, str, str]] = field(default_factory=list)
+    latency_ms: int = 0
+
+
+ORDER_FILE = os.path.expanduser("~/.config/htop-multi/order.json")
+
+
+def load_order() -> List[str]:
+    """Load saved host alias order from ~/.config/htop-multi/order.json."""
+    try:
+        with open(ORDER_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [str(x) for x in data]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def save_order(entries: List[HostEntry]) -> None:
+    """Persist current host alias order to ~/.config/htop-multi/order.json."""
+    os.makedirs(os.path.dirname(ORDER_FILE), exist_ok=True)
+    with open(ORDER_FILE, "w", encoding="utf-8") as f:
+        json.dump([e.alias for e in entries], f, indent=2)
+
+
+def apply_order(entries: List[HostEntry]) -> List[HostEntry]:
+    """Sort entries according to saved order, appending any new hosts at the end."""
+    order = load_order()
+    if not order:
+        return entries
+    rank = {alias: i for i, alias in enumerate(order)}
+    return sorted(entries, key=lambda e: (rank.get(e.alias, len(order)), entries.index(e)))
+
+
+def parse_ssh_config(include_all: bool = False) -> List[HostEntry]:
+    """Parse ~/.ssh/config into HostEntry items, skipping git-only entries."""
+    cfg_path = os.path.expanduser("~/.ssh/config")
+    entries: List[HostEntry] = [
+        HostEntry(alias="localhost", hostname="127.0.0.1", user=os.getenv("USER", ""), is_local=True)
+    ]
+    if not os.path.exists(cfg_path):
+        return entries
+
+    raw_blocks: List[Dict[str, str]] = []
+    current: Optional[Dict[str, str]] = None
+
+    with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = re.split(r"\s+", line, maxsplit=1)
+            if len(parts) < 2:
+                continue
+            key, val = parts[0].lower(), parts[1].strip()
+            if key == "host":
+                if "*" in val or "?" in val:
+                    current = None
+                    continue
+                alias = val.split()[0]
+                current = {"alias": alias, "hostname": alias, "user": os.getenv("USER", ""), "port": "22"}
+                raw_blocks.append(current)
+            elif current is not None:
+                if key in ("hostname", "user", "port"):
+                    current[key] = val
+
+    seen_hostnames = set()
+    for blk in raw_blocks:
+        if blk["user"] == "git":
+            continue
+        if not include_all:
+            if blk["hostname"] in seen_hostnames:
+                continue
+            seen_hostnames.add(blk["hostname"])
+            entries.append(
+                HostEntry(
+                    alias=blk["alias"],
+                    hostname=blk["hostname"],
+                    user=blk["user"],
+                    port=blk["port"],
+                )
+            )
+    return apply_order(entries)
+
+
+def parse_probe_output(entry: HostEntry, output: str, latency_ms: int) -> HostStatus:
+    """Parse key=value output from REMOTE_PROBE into HostStatus."""
+    st = HostStatus(entry=entry, state="ONLINE", latency_ms=latency_ms)
+    in_procs = False
+    for line in output.splitlines():
+        if line == "PROCS_START":
+            in_procs = True
+            continue
+        if in_procs:
+            parts = line.split("|")
+            if len(parts) == 4:
+                st.procs.append((parts[0], parts[1], parts[2], parts[3]))
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k == "HOST":
+            st.host = v
+        elif k == "OS":
+            st.os_name = v
+        elif k == "ARCH":
+            st.arch = v
+        elif k == "CPU":
+            st.cpu_model = v
+        elif k == "CORES":
+            st.cores = v
+        elif k == "MEM_TOT":
+            st.mem_tot_mb = int(v) if v.isdigit() else 0
+        elif k == "MEM_USED":
+            st.mem_used_mb = int(v) if v.isdigit() else 0
+        elif k == "LOAD":
+            st.load = v
+        elif k == "CPU_PCT":
+            try:
+                st.cpu_pct = float(v)
+            except ValueError:
+                st.cpu_pct = 0.0
+        elif k == "UP":
+            st.uptime = v
+        elif k == "DISK":
+            st.disk = v
+        elif k == "TEMP":
+            st.temp = v
+    return st
+
+
+def probe_host(entry: HostEntry, timeout: int = 4) -> HostStatus:
+    """Run REMOTE_PROBE locally or over SSH."""
+    t0 = time.monotonic()
+    if entry.is_local:
+        cmd = ["sh", "-c", REMOTE_PROBE]
+    else:
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={timeout}",
+            "-o", "StrictHostKeyChecking=accept-new",
+            entry.alias,
+            "sh -s",
+        ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=None if entry.is_local else REMOTE_PROBE,
+            text=True,
+            capture_output=True,
+            timeout=timeout + 3,
+        )
+        ms = int((time.monotonic() - t0) * 1000)
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip().splitlines()[-1:] or ["SSH error"]
+            msg = err[0]
+            state = "AUTH_ERR" if "Permission denied" in msg else "OFFLINE"
+            return HostStatus(entry=entry, state=state, error=msg, latency_ms=ms)
+        return parse_probe_output(entry, proc.stdout, ms)
+    except subprocess.TimeoutExpired:
+        return HostStatus(entry=entry, state="OFFLINE", error="Timeout", latency_ms=timeout * 1000)
+    except Exception as exc:
+        return HostStatus(entry=entry, state="OFFLINE", error=str(exc))
+
+
+def collect_all(entries: List[HostEntry]) -> List[HostStatus]:
+    """Probe all hosts concurrently, preserving entry order."""
+    results: Dict[str, HostStatus] = {}
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(entries)))) as pool:
+        futs = {pool.submit(probe_host, e): e.alias for e in entries}
+        for fut in as_completed(futs):
+            alias = futs[fut]
+            results[alias] = fut.result()
+    return [results[e.alias] for e in entries]
+
+
+def fmt_mem(used_mb: int, tot_mb: int) -> str:
+    if tot_mb <= 0:
+        return "-"
+    pct = (used_mb / tot_mb) * 100
+    return f"{used_mb/1024:.1f}/{tot_mb/1024:.1f}G ({pct:.0f}%)"
+
+
+def make_bar(pct: float, width: int = 10) -> str:
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round((pct / 100.0) * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + f"] {pct:5.1f}%"
+
+
+def print_once(statuses: List[HostStatus]) -> None:
+    """Print a static summary table to stdout."""
+    hdr = f"{'HOST':<18} {'STATUS':<9} {'OS':<24} {'CPU':<18} {'RAM':<18} {'DISK /':<16} {'TEMP':<6} {'LOAD'}"
+    print(hdr)
+    print("-" * len(hdr))
+    for st in statuses:
+        if st.state != "ONLINE":
+            print(f"{st.entry.alias:<18} {st.state:<9} {st.entry.user}@{st.entry.hostname}:{st.entry.port} ({st.error})")
+            continue
+        cpu_str = f"{st.cpu_pct:5.1f}% ({st.cores}c)"
+        ram_str = fmt_mem(st.mem_used_mb, st.mem_tot_mb)
+        os_short = st.os_name[:23]
+        print(f"{st.entry.alias:<18} {st.state:<9} {os_short:<24} {cpu_str:<18} {ram_str:<18} {st.disk:<16} {st.temp:<6} {st.load}")
+
+
+def run_interactive_ssh(entry: HostEntry, htop_mode: bool) -> None:
+    """Temporarily leave curses and launch htop (or ssh shell) on the selected host."""
+    curses.endwin()
+    if entry.is_local:
+        cmd = ["htop"] if (htop_mode and shutil.which("htop")) else [os.getenv("SHELL", "bash")]
+    else:
+        if htop_mode:
+            cmd = ["ssh", "-t", entry.alias, "command -v htop >/dev/null 2>&1 && htop || top"]
+        else:
+            cmd = ["ssh", entry.alias]
+    try:
+        subprocess.run(cmd)
+    except KeyboardInterrupt:
+        pass
+
+
+def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool) -> None:
+    curses.curs_set(0)
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_GREEN, -1)
+    curses.init_pair(2, curses.COLOR_RED, -1)
+    curses.init_pair(3, curses.COLOR_YELLOW, -1)
+    curses.init_pair(4, curses.COLOR_CYAN, -1)
+    curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_CYAN)
+
+    stdscr.timeout(100)
+    selected = 0
+    lock = threading.Lock()
+    refresh_event = threading.Event()
+    stop_event = threading.Event()
+
+    state = {
+        "entries": list(entries),
+        "statuses": [HostStatus(entry=e) for e in entries],
+        "fetching": True,
+        "last_updated": "--:--:--",
+    }
+
+    def worker() -> None:
+        while not stop_event.is_set():
+            with lock:
+                cur_entries = list(state["entries"])
+                state["fetching"] = True
+            new_statuses = collect_all(cur_entries)
+            with lock:
+                # Preserve order for current entries
+                by_alias = {s.entry.alias: s for s in new_statuses}
+                state["statuses"] = [by_alias.get(e.alias, HostStatus(entry=e)) for e in state["entries"]]
+                state["fetching"] = False
+                state["last_updated"] = time.strftime("%H:%M:%S")
+            refresh_event.clear()
+            refresh_event.wait(timeout=interval)
+
+    bg = threading.Thread(target=worker, daemon=True)
+    bg.start()
+
+    try:
+        while True:
+            with lock:
+                statuses = list(state["statuses"])
+                fetching = state["fetching"]
+                last_updated = state["last_updated"]
+
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+
+            sync_txt = " [atualizando...]" if fetching else ""
+            title = f" htop-multi | Hosts: {len(statuses)} | Refresh: {interval}s | Updated: {last_updated}{sync_txt} "
+            stdscr.addnstr(0, 0, title.ljust(w), w - 1, curses.color_pair(5) | curses.A_BOLD)
+
+            col_hdr = f" {'HOST':<16} {'STATE':<8} {'CPU':<19} {'RAM':<18} {'DISK /':<15} {'TEMP':<5} {'LOAD':<16} {'UPTIME'}"
+            stdscr.addnstr(2, 0, col_hdr, w - 1, curses.A_BOLD | curses.color_pair(4))
+
+            row = 3
+            for idx, st in enumerate(statuses):
+                if row >= h - 9:
+                    break
+                is_sel = idx == selected
+                if st.state == "ONLINE":
+                    cpu_txt = make_bar(st.cpu_pct, 8)
+                    ram_txt = fmt_mem(st.mem_used_mb, st.mem_tot_mb)
+                    line = f" {st.entry.alias:<16} {'ONLINE':<8} {cpu_txt:<19} {ram_txt:<18} {st.disk:<15} {st.temp:<5} {st.load:<16} {st.uptime}"
+                    color = curses.color_pair(5) if is_sel else curses.color_pair(1)
+                elif st.state == "PENDING":
+                    line = f" {st.entry.alias:<16} {'WAIT':<8} {st.entry.user}@{st.entry.hostname}:{st.entry.port} (conectando...)"
+                    color = curses.color_pair(5) if is_sel else curses.color_pair(4)
+                else:
+                    line = f" {st.entry.alias:<16} {st.state:<8} {st.entry.user}@{st.entry.hostname}:{st.entry.port} - {st.error}"
+                    color = curses.color_pair(5) if is_sel else (curses.color_pair(3) if st.state == "AUTH_ERR" else curses.color_pair(2))
+                stdscr.addnstr(row, 0, line.ljust(w - 1) if is_sel else line, w - 1, color)
+                row += 1
+
+            # Detail panel for selected host
+            if statuses and 0 <= selected < len(statuses):
+                sel = statuses[selected]
+                det_y = max(row + 1, h - 8)
+                if det_y < h - 2:
+                    stdscr.addnstr(det_y, 0, ("-" * (w - 1)), w - 1, curses.color_pair(4))
+                    if sel.state == "ONLINE":
+                        info = f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} ({sel.latency_ms}ms) | {sel.os_name} ({sel.arch}) | {sel.cpu_model} ({sel.cores} cores)"
+                        stdscr.addnstr(det_y + 1, 0, info, w - 1, curses.A_BOLD)
+                        stdscr.addnstr(det_y + 2, 0, " Top Processos (PID | CMD | %CPU | %MEM):", w - 1, curses.color_pair(4))
+                        for i, p in enumerate(sel.procs[:4]):
+                            if det_y + 3 + i >= h - 1:
+                                break
+                            stdscr.addnstr(det_y + 3 + i, 2, f"{p[0]:<8} {p[1]:<22} CPU: {p[2]:>5}%   MEM: {p[3]:>5}%", w - 3)
+                    elif sel.state == "PENDING":
+                        stdscr.addnstr(det_y + 1, 0, f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} | Aguardando resposta...", w - 1, curses.color_pair(4))
+                    else:
+                        stdscr.addnstr(det_y + 1, 0, f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} | Erro: {sel.error}", w - 1, curses.color_pair(2))
+
+            footer = " [Enter/h] htop  [s] SSH  [K/J] Mover cima/baixo  [r] Atualizar  [a] Todos  [q] Sair "
+            stdscr.addnstr(h - 1, 0, footer.ljust(w - 1), w - 1, curses.color_pair(5))
+            stdscr.refresh()
+
+            ch = stdscr.getch()
+            if ch in (ord("q"), ord("Q")):
+                break
+            elif ch in (curses.KEY_UP, ord("k")):
+                selected = max(0, selected - 1)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                selected = min(max(0, len(statuses) - 1), selected + 1)
+            elif ch in (ord("K"), curses.KEY_SR, ord("[")):
+                if selected > 0:
+                    with lock:
+                        cur_e = state["entries"]
+                        cur_s = state["statuses"]
+                        cur_e[selected - 1], cur_e[selected] = cur_e[selected], cur_e[selected - 1]
+                        cur_s[selected - 1], cur_s[selected] = cur_s[selected], cur_s[selected - 1]
+                        save_order(cur_e)
+                    selected -= 1
+            elif ch in (ord("J"), curses.KEY_SF, ord("]")):
+                if selected < len(statuses) - 1:
+                    with lock:
+                        cur_e = state["entries"]
+                        cur_s = state["statuses"]
+                        cur_e[selected + 1], cur_e[selected] = cur_e[selected], cur_e[selected + 1]
+                        cur_s[selected + 1], cur_s[selected] = cur_s[selected], cur_s[selected + 1]
+                        save_order(cur_e)
+                    selected += 1
+            elif ch in (ord("r"), ord("R")):
+                refresh_event.set()
+            elif ch in (ord("a"), ord("A")):
+                include_all = not include_all
+                new_entries = parse_ssh_config(include_all=include_all)
+                with lock:
+                    old_map = {s.entry.alias: s for s in state["statuses"]}
+                    state["entries"] = new_entries
+                    state["statuses"] = [old_map.get(e.alias, HostStatus(entry=e)) for e in new_entries]
+                selected = min(selected, max(0, len(new_entries) - 1))
+                refresh_event.set()
+            elif ch in (10, 13, curses.KEY_ENTER, ord("h"), ord("H")):
+                if statuses:
+                    run_interactive_ssh(statuses[selected].entry, htop_mode=True)
+                    stdscr.clear()
+                    refresh_event.set()
+            elif ch in (ord("s"), ord("S")):
+                if statuses:
+                    run_interactive_ssh(statuses[selected].entry, htop_mode=False)
+                    stdscr.clear()
+                    refresh_event.set()
+    finally:
+        stop_event.set()
+        refresh_event.set()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="htop-multi: Monitor multi-host via SSH")
+    parser.add_argument("hosts", nargs="*", help="Hosts específicos (opcional; padrão lê ~/.ssh/config)")
+    parser.add_argument("-i", "--interval", type=int, default=5, help="Intervalo de atualização em segundos (padrão: 5)")
+    parser.add_argument("-a", "--all", action="store_true", help="Mostrar todos os aliases do ~/.ssh/config (sem deduplicar por IP)")
+    parser.add_argument("--once", action="store_true", help="Exibir uma única vez no terminal e sair")
+    args = parser.parse_args()
+
+    if args.hosts:
+        entries = [HostEntry(alias="localhost", hostname="127.0.0.1", user=os.getenv("USER", ""), is_local=True)]
+        cfg_map = {e.alias: e for e in parse_ssh_config(include_all=True)}
+        for h in args.hosts:
+            entries.append(cfg_map.get(h, HostEntry(alias=h, hostname=h, user=os.getenv("USER", ""))))
+    else:
+        entries = parse_ssh_config(include_all=args.all)
+
+    if args.once:
+        print_once(collect_all(entries))
+        return
+
+    curses.wrapper(draw_tui, entries, args.interval, args.all)
+
+
+if __name__ == "__main__":
+    main()
