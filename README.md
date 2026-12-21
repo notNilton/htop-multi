@@ -1,19 +1,19 @@
 # htop-multi
 
-Monitor de sistema multi-host via SSH no terminal, com interface TUI (`curses`) inspirada no `htop` e suporte híbrido para **Linux** e **macOS**.
+Multi-host system monitor over SSH in the terminal, featuring an `htop`-inspired `curses` TUI with hybrid support for **Linux** and **macOS**.
 
-Zero dependências externas — usa apenas a biblioteca padrão do Python 3.
+Zero external dependencies — built entirely with the Python 3 standard library.
 
-## Recursos
+## Features
 
-- **Descoberta automática via `~/.ssh/config`**: lê seus hosts SSH configurados (ignorando entradas `User git` e deduplicando aliases do mesmo IP por padrão) + `localhost`.
-- **Coleta paralela e assíncrona**: consulta todos os hosts em paralelo em uma thread em segundo plano, mantendo a navegação fluida e sem travamentos.
-- **Suporte híbrido (Linux + macOS)**: coleta OS, arquitetura, CPU, núcleos, % de uso, RAM, disco `/`, temperatura, load average, uptime e top processos.
-- **Acesso rápido**: abra o `htop` remoto (com fallback para `top`) ou um shell `ssh` direto no host selecionado.
-- **Ordenação persistente**: reordene os hosts como preferir e a ordem fica salva automaticamente em `~/.config/htop-multi/order.json`.
-- **Modo CLI (`--once`)**: imprime uma tabela resumida no terminal e sai.
+- **Automatic `~/.ssh/config` discovery**: reads your configured SSH hosts (skipping `User git` entries and deduplicating aliases pointing to the same host by default) plus `localhost`.
+- **Parallel, non-blocking collection**: probes all hosts concurrently in a background thread so navigation stays instant and responsive.
+- **Hybrid support (Linux + macOS)**: collects OS, architecture, CPU model/cores, CPU %, RAM, `/` disk usage, temperature, load average, uptime, and top processes.
+- **Quick actions**: launch remote `htop` (falling back to `top`) or an interactive `ssh` shell directly on the selected host.
+- **Persistent ordering**: reorder hosts however you like and the layout is automatically saved to `~/.config/htop-multi/order.json`.
+- **CLI mode (`--once`)**: prints a clean summary table to stdout and exits.
 
-## Instalação
+## Installation
 
 ```bash
 git clone git@github.com:notNilton/htop-multi.git
@@ -22,34 +22,34 @@ mkdir -p ~/.local/bin
 ln -sf "$(pwd)/htop-multi" ~/.local/bin/htop-multi
 ```
 
-Certifique-se de que `~/.local/bin` está no seu `PATH`.
+Make sure `~/.local/bin` is in your `PATH`.
 
-## Uso
+## Usage
 
-### Modo interativo (TUI)
+### Interactive TUI mode
 
 ```bash
 htop-multi
 ```
 
-Opções:
-- `-i, --interval <seg>`: intervalo de atualização em segundos (padrão: `5`)
-- `-a, --all`: exibe todos os aliases do `~/.ssh/config` sem deduplicar por IP
-- `--once`: exibe a tabela uma única vez e sai
-- `htop-multi host1 host2`: monitora apenas os hosts informados
+Options:
+- `-i, --interval <sec>`: refresh interval in seconds (default: `5`)
+- `-a, --all`: show all aliases from `~/.ssh/config` without deduplicating by host
+- `--once`: print status once to stdout and exit
+- `htop-multi host1 host2`: monitor only the specified hosts
 
-### Atalhos no modo interativo
+### Keybindings
 
-| Tecla | Ação |
+| Key | Action |
 | --- | --- |
-| `↑` / `↓` ou `k` / `j` | Navegar entre os hosts |
-| `Enter` ou `h` | Abrir `htop` (ou `top`) no host selecionado |
-| `s` | Abrir shell `ssh` no host selecionado |
-| `K` / `J`, `Shift+↑` / `Shift+↓`, `[` / `]` | Mover host para cima/baixo (salva automaticamente) |
-| `r` | Atualizar agora |
-| `a` | Alternar entre hosts únicos e todos os aliases |
-| `q` | Sair |
+| `↑` / `↓` or `k` / `j` | Navigate hosts |
+| `Enter` or `h` | Open `htop` (or `top`) on the selected host |
+| `s` | Open an `ssh` shell on the selected host |
+| `K` / `J`, `Shift+↑` / `Shift+↓`, `[` / `]` | Move host up/down (saved automatically) |
+| `r` | Refresh now |
+| `a` | Toggle unique hosts vs. all aliases |
+| `q` | Quit |
 
-## Licença
+## License
 
 MIT

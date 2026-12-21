@@ -368,7 +368,7 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
             h, w = stdscr.getmaxyx()
             stdscr.erase()
 
-            sync_txt = " [atualizando...]" if fetching else ""
+            sync_txt = " [refreshing...]" if fetching else ""
             title = f" htop-multi | Hosts: {len(statuses)} | Refresh: {interval}s | Updated: {last_updated}{sync_txt} "
             stdscr.addnstr(0, 0, title.ljust(w), w - 1, curses.color_pair(5) | curses.A_BOLD)
 
@@ -386,7 +386,7 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
                     line = f" {st.entry.alias:<16} {'ONLINE':<8} {cpu_txt:<19} {ram_txt:<18} {st.disk:<15} {st.temp:<5} {st.load:<16} {st.uptime}"
                     color = curses.color_pair(5) if is_sel else curses.color_pair(1)
                 elif st.state == "PENDING":
-                    line = f" {st.entry.alias:<16} {'WAIT':<8} {st.entry.user}@{st.entry.hostname}:{st.entry.port} (conectando...)"
+                    line = f" {st.entry.alias:<16} {'WAIT':<8} {st.entry.user}@{st.entry.hostname}:{st.entry.port} (connecting...)"
                     color = curses.color_pair(5) if is_sel else curses.color_pair(4)
                 else:
                     line = f" {st.entry.alias:<16} {st.state:<8} {st.entry.user}@{st.entry.hostname}:{st.entry.port} - {st.error}"
@@ -403,17 +403,17 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
                     if sel.state == "ONLINE":
                         info = f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} ({sel.latency_ms}ms) | {sel.os_name} ({sel.arch}) | {sel.cpu_model} ({sel.cores} cores)"
                         stdscr.addnstr(det_y + 1, 0, info, w - 1, curses.A_BOLD)
-                        stdscr.addnstr(det_y + 2, 0, " Top Processos (PID | CMD | %CPU | %MEM):", w - 1, curses.color_pair(4))
+                        stdscr.addnstr(det_y + 2, 0, " Top Processes (PID | CMD | %CPU | %MEM):", w - 1, curses.color_pair(4))
                         for i, p in enumerate(sel.procs[:4]):
                             if det_y + 3 + i >= h - 1:
                                 break
                             stdscr.addnstr(det_y + 3 + i, 2, f"{p[0]:<8} {p[1]:<22} CPU: {p[2]:>5}%   MEM: {p[3]:>5}%", w - 3)
                     elif sel.state == "PENDING":
-                        stdscr.addnstr(det_y + 1, 0, f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} | Aguardando resposta...", w - 1, curses.color_pair(4))
+                        stdscr.addnstr(det_y + 1, 0, f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} | Waiting for response...", w - 1, curses.color_pair(4))
                     else:
-                        stdscr.addnstr(det_y + 1, 0, f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} | Erro: {sel.error}", w - 1, curses.color_pair(2))
+                        stdscr.addnstr(det_y + 1, 0, f" Config: {sel.entry.user}@{sel.entry.hostname}:{sel.entry.port} | Error: {sel.error}", w - 1, curses.color_pair(2))
 
-            footer = " [Enter/h] htop  [s] SSH  [K/J] Mover cima/baixo  [r] Atualizar  [a] Todos  [q] Sair "
+            footer = " [Enter/h] htop  [s] SSH  [K/J] Move up/down  [r] Refresh  [a] All  [q] Quit "
             stdscr.addnstr(h - 1, 0, footer.ljust(w - 1), w - 1, curses.color_pair(5))
             stdscr.refresh()
 
@@ -469,11 +469,11 @@ def draw_tui(stdscr, entries: List[HostEntry], interval: int, include_all: bool)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="htop-multi: Monitor multi-host via SSH")
-    parser.add_argument("hosts", nargs="*", help="Hosts específicos (opcional; padrão lê ~/.ssh/config)")
-    parser.add_argument("-i", "--interval", type=int, default=5, help="Intervalo de atualização em segundos (padrão: 5)")
-    parser.add_argument("-a", "--all", action="store_true", help="Mostrar todos os aliases do ~/.ssh/config (sem deduplicar por IP)")
-    parser.add_argument("--once", action="store_true", help="Exibir uma única vez no terminal e sair")
+    parser = argparse.ArgumentParser(description="htop-multi: Multi-host system monitor over SSH")
+    parser.add_argument("hosts", nargs="*", help="Specific hosts to monitor (default: reads ~/.ssh/config)")
+    parser.add_argument("-i", "--interval", type=int, default=5, help="Refresh interval in seconds (default: 5)")
+    parser.add_argument("-a", "--all", action="store_true", help="Show all aliases from ~/.ssh/config without deduplicating")
+    parser.add_argument("--once", action="store_true", help="Print status once to stdout and exit")
     args = parser.parse_args()
 
     if args.hosts:
