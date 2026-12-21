@@ -564,7 +564,10 @@ def main() -> None:
         print_once(collect_all(entries))
         return
 
-    curses.wrapper(draw_tui, entries, args.interval, args.all)
+    try:
+        curses.wrapper(draw_tui, entries, args.interval, args.all)
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
